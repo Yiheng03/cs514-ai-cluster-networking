@@ -25,6 +25,11 @@ At the same GPU and bandwidth, growing the host from 8 to 32 GPUs helps MoE
 about as much as GPT-3 (best configuration: H100 200 Gbit/s −32% vs. −29%,
 H100 400 Gbit/s −16% vs. −18%, H20 200 Gbit/s −11% vs. −14%;
 `results/hostsize_compare.csv`).
+With the same DP overlap on both models (50% or 80% of DP and all-to-all
+traffic hidden behind computation), MoE at 4K tokens/GPU still gains more from
+200→400 Gbit/s than GPT-3 (H20 both-50%: 5.0–5.5% vs. 3.2%; both-80%: 2.1–2.4%
+vs. 1.4%); the EP-placement trend at 16K tokens/GPU mostly disappears once the
+all-to-all is hidden (`results/overlap_gain.csv`).
 
 ## Repository layout
 
@@ -40,6 +45,7 @@ experiments/           one script per study
   fig10_bandwidth.py   Figure 10 + batch / compute / overlap sensitivity
   fig11b_tp_hostsize.py Figure 11(b) + bandwidth / compute / TP-efficiency sensitivity
   deepseek_moe.py      MoE: bandwidth x EP, host size x EP, TP control, skew, +-25% compute
+  overlap_sensitivity.py MoE vs. GPT-3 bandwidth gain under DP / EP overlap
 analysis/
   digitize_fig10.py    read Figure 10 bar values from the paper PDF
   digitize_fig11b.py   read Figure 11(b) bar values from the paper PDF
@@ -69,7 +75,7 @@ git clone --recurse-submodules https://github.com/Yiheng03/cs514-ai-cluster-netw
 cd cs514-ai-cluster-networking
 git -C third_party/SimAI/aicb apply ../../../patches/aicb_no_aiob.patch
 (cd third_party/SimAI && ./scripts/build.sh -c analytical)
-sh run_all.sh                     # ~45 min; optional arg: paper PDF to re-digitize
+sh run_all.sh                     # ~70 min; optional arg: paper PDF to re-digitize
 ```
 
 `SIMAI_ROOT` can point to a SimAI checkout elsewhere.

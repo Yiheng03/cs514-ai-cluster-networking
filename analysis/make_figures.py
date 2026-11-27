@@ -181,7 +181,41 @@ def moe_skew():
     fig.savefig(FIG / "moe_skew.pdf")
 
 
+def overlap_gain():
+    # 200 -> 400 Gbit/s time saved under each (DP, EP) overlap setting.
+    # Floating bars span EP 8-64 for MoE; the tick is GPT-3 at the same DP overlap.
+    g = pd.read_csv(RES / "overlap_gain.csv")
+    cases = [(0.0, 0.0), (0.5, 0.0), (0.8, 0.0), (0.0, 0.5), (0.0, 0.8),
+             (0.5, 0.5), (0.8, 0.8)]
+    labels = ["none", "DP 50%", "DP 80%", "EP 50%", "EP 80%", "both 50%", "both 80%"]
+    case_idx = pd.Series(range(len(cases)), index=pd.MultiIndex.from_tuples(cases))
+    moe = g[g.model.str.startswith("Deep")]
+    rng = (moe.groupby(["gpu", "world", "dp_overlap", "ep_overlap"])
+              .saved_200_400_pct.agg(["min", "max"]).reset_index())
+    rng = rng[pd.MultiIndex.from_frame(rng[["dp_overlap", "ep_overlap"]]).isin(cases)]
+    rng["x"] = case_idx.loc[list(zip(rng.dp_overlap, rng.ep_overlap))].to_numpy()
+    gpt = g[g.model.str.startswith("GPT")].set_index(["gpu", "dp_overlap"]).saved_200_400_pct
+    fig, axes = plt.subplots(1, 2, figsize=(6.8, 2.4))
+    for ax, gpu in zip(axes, ["H100", "H20"]):
+        for i, world in enumerate([1024, 256]):
+            d = rng[(rng.gpu == gpu) & (rng.world == world)]
+            ax.bar(d.x + (i - 0.5) * 0.34, d["max"] - d["min"], 0.3, bottom=d["min"],
+                   color=SERIES[i], label=f"DeepSeek, {world} GPUs (EP 8–64)", **BAR)
+        x = np.arange(len(cases))
+        ref = gpt.loc[gpu].loc[[c[0] for c in cases]].to_numpy()
+        ax.scatter(x, ref, marker="_", s=260, color=INK, linewidths=1.6, zorder=3,
+                   label="GPT-3 175B, same DP overlap")
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels, rotation=30, ha="right", fontsize=7)
+        ax.set_title(f"{gpu}: time saved by 200 → 400 Gbit/s", fontsize=9)
+        ax.set_ylim(0, None)
+    axes[0].set_ylabel("Iteration-time reduction (%)")
+    axes[0].legend(fontsize=6.5, ncol=3, loc="lower left", bbox_to_anchor=(0, 1.1))
+    fig.savefig(FIG / "overlap_gain.pdf")
+
+
 if __name__ == "__main__":
-    for f in (fig10, fig11b, moe_gain, moe_breakdown, moe_hostsize, moe_skew):
+    for f in (fig10, fig11b, moe_gain, moe_breakdown, moe_hostsize, moe_skew,
+              overlap_gain):
         f()
         print("ok", f.__name__)

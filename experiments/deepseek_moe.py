@@ -39,13 +39,15 @@ def workload(world, ep, tp):
     return _cache[key]
 
 
-def run_point(cal, *, world, ep, tp, gps, bw, gpu, tag, skew=1.0, comp_scale=1.0):
+def run_point(cal, *, world, ep, tp, gps, bw, gpu, tag, skew=1.0, comp_scale=1.0,
+              dp_overlap=0.0, ep_overlap=0.0):
     header, df = workload(world, ep, tp)
     d = W.fill_compute(df, "deepseek16", cal[gpu] / comp_scale, tp=tp)
     if skew != 1.0:
         d = W.apply_skew(d, skew)
     path = W.write_workload(header, d, C.WORKLOAD_DIR / "moe" / f"{tag}.txt")
-    r = sim.run(path, world, gps, bw, gpu, tag)
+    r = sim.run(path, world, gps, bw, gpu, tag,
+                dp_overlap=dp_overlap, ep_overlap=ep_overlap)
     return dict(gpu=gpu, world=world, ep=ep, tp=tp, gpus_per_host=gps,
                 bw_gbit=bw, skew=skew, comp_scale=comp_scale,
                 tokens_per_gpu=GBS * SEQ // world,
