@@ -21,6 +21,10 @@ Only the 100 Gbit/s computation segment is calibrated; every other point is a
 prediction. Figure 11(b) reproduces only in direction (see the report).
 For DeepSeek, the H20 200→400 Gbit/s gain is 9–10% at 4K tokens/GPU (vs. 6% for
 GPT-3) and 3–7% at 16K tokens/GPU, rising as EP groups leave the host.
+At the same GPU and bandwidth, growing the host from 8 to 32 GPUs helps MoE
+about as much as GPT-3 (best configuration: H100 200 Gbit/s −32% vs. −29%,
+H100 400 Gbit/s −16% vs. −18%, H20 200 Gbit/s −11% vs. −14%;
+`results/hostsize_compare.csv`).
 
 ## Repository layout
 
@@ -40,6 +44,7 @@ analysis/
   digitize_fig10.py    read Figure 10 bar values from the paper PDF
   digitize_fig11b.py   read Figure 11(b) bar values from the paper PDF
   memory_check.py      per-GPU model-state memory estimate
+  hostsize_compare.py  MoE vs. GPT-3 host-size benefit at the same bandwidth
   make_figures.py      all report figures
 data/                  digitized paper values (CSV)
 results/               tidy result tables (CSV) + calibration.json

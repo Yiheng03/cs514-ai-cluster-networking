@@ -11,4 +11,5 @@ python3 experiments/fig10_bandwidth.py      # calibration + Figure 10 (~5 min)
 python3 experiments/fig11b_tp_hostsize.py   # Figure 11(b) + sensitivities (~20 min)
 python3 experiments/deepseek_moe.py         # MoE extension (~15 min)
 python3 analysis/memory_check.py
+python3 analysis/hostsize_compare.py        # MoE vs. GPT-3 host size, same bandwidth
 python3 analysis/make_figures.py

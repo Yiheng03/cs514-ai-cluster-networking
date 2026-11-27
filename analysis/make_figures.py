@@ -136,23 +136,30 @@ def moe_breakdown():
 
 
 def moe_hostsize():
-    B = pd.read_csv(RES / "moe_hostsize_ep.csv")
-    g = pd.read_csv(RES / "fig11b_ours.csv")
-    fig, axes = plt.subplots(1, 2, figsize=(6.8, 2.3))
-    for ax, (gpu, bw) in zip(axes, [("H100", 200), ("H20", 200)]):
-        d = B[(B.gpu == gpu) & (B.bw_gbit == bw)]
+    # Same GPU and bandwidth for both models; each line is normalized to its
+    # own 8-GPU-host time, so the slopes compare the host-size benefit directly.
+    c = pd.read_csv(RES / "hostsize_compare.csv")
+    hosts = [8, 16, 32]
+    cols = [f"t_host{h}" for h in hosts]
+    fig, axes = plt.subplots(1, 3, figsize=(6.8, 2.3), sharey=True)
+    for ax, (gpu, bw) in zip(axes, [("H100", 200), ("H100", 400), ("H20", 200)]):
+        d = c[(c.gpu == gpu) & (c.bw_gbit == bw)].set_index(["model", "config"])
+        norm = d[cols].div(d["t_host8"], axis=0)
         for i, ep in enumerate([8, 16, 32, 64]):
-            s = d[d.ep == ep].sort_values("gpus_per_host")
-            ax.plot(s.gpus_per_host, s.t_total, marker="o", ms=4, lw=1.6,
-                    color=SERIES[i], label=f"EP {ep}")
+            ax.plot(hosts, norm.loc[("DeepSeek-V2-Lite", f"EP {ep}")], marker="o",
+                    ms=4, lw=1.6, color=SERIES[i], label=f"DeepSeek EP {ep}")
+        ax.plot(hosts, norm.loc[("GPT-3 175B", "TP 8")], ls="--", lw=1.4,
+                color=INK, label="GPT-3 TP 8")
+        ax.plot(hosts, norm.loc[("GPT-3 175B", "best")], ls=":", lw=1.4,
+                color=MUTED, label="GPT-3 best TP")
         ax.set_xscale("log", base=2)
-        ax.set_xticks([8, 16, 32])
-        ax.set_xticklabels(["8", "16", "32"])
+        ax.set_xticks(hosts)
+        ax.set_xticklabels([str(h) for h in hosts])
         ax.set_xlabel("GPUs per host")
-        ax.set_title(f"DeepSeek, {gpu}, {bw} Gbit/s", fontsize=9)
-        ax.set_ylim(0, None)
-    axes[0].set_ylabel("Iteration time (s)")
-    axes[0].legend(fontsize=7, ncol=4, loc="lower left", bbox_to_anchor=(0, 1.1))
+        ax.set_title(f"{gpu}, {bw} Gbit/s", fontsize=9)
+        ax.set_ylim(0.5, 1.05)
+    axes[0].set_ylabel("Time vs. 8-GPU host")
+    axes[0].legend(fontsize=6.5, ncol=6, loc="lower left", bbox_to_anchor=(0, 1.1))
     fig.savefig(FIG / "moe_hostsize.pdf")
 
 
