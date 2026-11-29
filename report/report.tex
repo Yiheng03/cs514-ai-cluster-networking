@@ -1,0 +1,448 @@
+\frenchspacing
+\documentclass[letterpaper,twocolumn,10pt]{article}
+\usepackage[twoside=true, head=13pt,
+     paperwidth=8.5in, paperheight=11in,
+     includeheadfoot=false, columnsep=2pc,
+     top=1in, bottom=1in, inner=0.75in, outer=0.75in,
+     marginparwidth=2pc,heightrounded]{geometry}
+
+\usepackage{graphicx}
+\usepackage[tt=false, type1=true]{libertine}
+\usepackage{mathptmx}
+\usepackage{amssymb}
+\usepackage{amsmath}
+\usepackage[varqu]{zi4}
+\usepackage[T1]{fontenc}
+\usepackage{enumitem}
+% Make caption font different from other fonts
+\usepackage[font={footnotesize},labelfont={footnotesize,bf},textfont={footnotesize,it}]{caption}
+\interfootnotelinepenalty=10000
+
+\usepackage[hidelinks]{hyperref}
+\usepackage{tabularx,booktabs,array}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\graphicspath{{../figures/}}
+\setlist{nosep,leftmargin=*}
+
+\newcommand{\gbit}{~Gbit/s}
+\newcommand{\RQ}[1]{\textbf{RQ#1}}
+
+\title{Designing AI Training Clusters with Simulation:\\From GPT-3 to Mixture-of-Experts Workloads}
+\author{Yiheng Fan \quad Ying Xiong\\[2pt]
+Group 5 --- CS514/ECE558 Advanced Computer Networks, Duke University\\[2pt]
+Code and data: \url{https://github.com/Yiheng03/cs514-ai-cluster-networking}}
+\date{}
+
+\begin{document}
+\pagestyle{plain}
+\maketitle
+
+\begin{abstract}
+An AI training cluster has two network tiers: a fast NVLink/NVSwitch domain inside each host and a slower RDMA network between hosts. How much inter-host bandwidth to buy per GPU, and how many GPUs to put behind one NVSwitch, are expensive and long-lived decisions. The SimAI paper (NSDI'25) made both decisions in simulation for dense GPT-3 training. We ask whether those conclusions can be reproduced with the public SimAI-Analytical simulator and AICB workload generator, and whether they still hold for a mixture-of-experts (MoE) model, whose all-to-all traffic moves between the two tiers as the expert-parallel (EP) group grows. Using two workload corrections and a single-point computation calibration per GPU, we reproduce the paper's bandwidth study (Figure~10) within 0.5\% at all six points, including the 19\% (H100) and 11\%/6\% (H20) gains behind its host design. The host-size study (Figure~11(b)) reproduces in direction only, and we trace the gap to kernel efficiency, which FLOP-proportional timing omits. For DeepSeek-V2-Lite across 690 simulations, doubling bandwidth from 200 to 400\gbit{} saves more time than for GPT-3 when each GPU processes few tokens (H20: 9--10\% vs.\ 6\%), and this holds when 50\% or 80\% of communication overlaps computation. With many tokens per GPU, the gain rises as EP groups leave the host, but this trend disappears once the all-to-all is hidden. Larger NVSwitch hosts help MoE about as much as GPT-3; what changes is that the host should be sized for the EP group rather than the TP group.
+\end{abstract}
+
+%% ===================================================================
+\section{Introduction}\label{sec:intro}
+
+\paragraph{Problem.} Large-model training splits a model and its data across thousands of GPUs, so every iteration ends in communication: activations exchanged inside a layer, gradients averaged across replicas, and, for MoE models, tokens routed to experts on other GPUs. A modern cluster carries this traffic on two very different networks. Inside a host, GPUs share an NVSwitch with hundreds of GB/s per GPU (\emph{scale-up}). Between hosts, each GPU has an RDMA NIC that provides 100--400\gbit{}, that is, 12.5--50~GB/s (\emph{scale-out}), connected by a multi-rail Clos fabric such as Alibaba's HPN~\cite{hpn}. Two provisioning questions follow: \emph{how much scale-out bandwidth does each GPU need}, and \emph{how large should the scale-up domain be}? Both decisions are made before the cluster is built and stay fixed for years, and the answer depends on which communication lands on which tier. That mapping is set by the parallelization strategy and the model.
+
+\paragraph{Motivation.} SimAI~\cite{simai} combines a workload generator, a computation model, and a collective-communication model to answer such questions without a cluster. In its \S5 it settled two production decisions for dense GPT-3 175B training: 400\gbit{} per GPU for H100 hosts but only 200\gbit{} for H20 hosts, because the slower H20 gains just 6\% from 200$\rightarrow$400\gbit{} (Figure~10); and keep the tensor-parallel (TP) group at 8 even on larger NVSwitch hosts, spending extra GPUs on data parallelism (DP) instead (Figure~11(b)). Two things make these results worth re-examining. First, the paper used internal tooling and does not report every input (the global batch size, the bandwidth for Figure~11), so it is not obvious that the public release reproduces them. Second, both studies used a dense model. Today's frontier models are increasingly MoE~\cite{deepseekv2,deepseekv3}. MoE adds an all-to-all exchange in every layer, and whether that traffic stays on NVSwitch or crosses the NICs depends on the EP group size relative to the host size. A guideline derived for dense traffic could therefore be wrong for MoE in either direction.
+
+\paragraph{Research questions.}
+\begin{itemize}
+\item \RQ{1} (replication): Can the public SimAI-Analytical and AICB reproduce the paper's bandwidth (Figure~10) and host-size/TP (Figure~11(b)) studies, and what does that require?
+\item \RQ{2} (bandwidth for MoE): Does ``200\gbit{} is enough for H20'' still hold for an MoE model? How does the value of scale-out bandwidth depend on where the EP all-to-all runs?
+\item \RQ{3} (scale-up for MoE): Do larger NVSwitch hosts help MoE more than dense models, and which parallel group should a host be sized for?
+\item \RQ{4} (robustness): Which conclusions survive uncertainty in computation time, expert-load imbalance, and computation-communication overlap?
+\end{itemize}
+Our proposal hypothesized that MoE gains more from bandwidth than GPT-3 once EP groups cross hosts. \S\ref{sec:eval} shows that this is true only in part.
+
+\paragraph{Contributions.} (1)~A scripted, version-pinned replication of SimAI Figures~10 and~11(b) using only public code, including two workload corrections without which the public tools do not match the paper (\S\ref{sec:design-workload}). (2)~A diagnosis of why Figure~11(b) reproduces only in direction. (3)~An MoE study that varies bandwidth, EP size, host size, TP size, expert-load skew, computation time, and overlap, with the dense GPT-3 baseline run under matched conditions (690 simulator runs). (4)~A full artifact: code, raw simulator outputs, a one-command rerun on a laptop CPU, and a Docker demo.
+
+%% ===================================================================
+\section{Background and Related Work}\label{sec:related}
+
+\paragraph{Parallelism and where its traffic goes.} Megatron-style training~\cite{megatron} combines four kinds of parallelism. \emph{TP} splits each layer's matrices across GPUs and all-reduces activations in every layer; its many latency-sensitive messages are normally kept inside one NVSwitch host. \emph{Pipeline parallelism} (PP) splits layers into stages and sends activations point-to-point between stages. \emph{DP} replicates the model and all-reduces (or reduce-scatters and all-gathers) gradients once per iteration; this is large, bandwidth-bound traffic that crosses hosts. \emph{EP} places an MoE layer's experts on different GPUs, and each MoE layer performs an all-to-all \emph{dispatch} before expert computation and a \emph{combine} after it, in both the forward and backward passes. EP groups of up to the host size keep this all-to-all on NVSwitch; larger groups send most of it through the NICs. Expert parameters are replicated across the remaining GPUs, so expert gradients need their own \emph{expert-DP} synchronization.
+
+\paragraph{Related work.} Table~\ref{tab:position} positions our project. ASTRA-sim~\cite{astra} and ASTRA-sim2.0~\cite{astra2} model collectives over hierarchical topologies, and SimAI grew out of ASTRA-sim. SimAI adds a framework-faithful workload generator (AICB~\cite{aicb}), NCCL-faithful collective algorithms, and an analytical mode fast enough for design sweeps~\cite{simai,simai-code}. Megatron-LM~\cite{megatron} measures how TP, PP, and DP interact on real clusters and motivates keeping TP within a host. HPN~\cite{hpn} describes the production network SimAI's case studies assume: 8-GPU hosts with one NIC per GPU on a dual-plane, multi-rail fabric. On the MoE side, DeepSeek-V3~\cite{deepseekv3} trains with EP instead of TP and hides most all-to-all time behind computation, and Odin~\cite{odin} shows that all-to-all traffic creates congestion-control problems that bandwidth averages do not capture. Prior work either builds a simulator or a network, or optimizes MoE communication on a fixed cluster. We do not propose a new simulator. We test how far the public tools reproduce published design guidance and whether that guidance transfers to MoE traffic.
+
+\begin{table*}[t]
+\centering\footnotesize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{tabularx}{\textwidth}{@{}p{0.12\textwidth}XXp{0.15\textwidth}X@{}}
+\toprule
+Work & Main question & How performance is obtained & MoE / all-to-all & Relation to this project \\
+\midrule
+SimAI~\cite{simai} & Host design and parallelization for large-scale LLM training & Simulation (analytical and ns-3), validated on production clusters & Supported in AICB; experts assumed evenly loaded & Seed paper; we reproduce Figs.~10 and 11(b) and extend them to MoE \\
+ASTRA-sim~\cite{astra}, 2.0~\cite{astra2} & SW/HW co-design of distributed training; hierarchical networks & Simulation of collectives over modeled topologies & Not LLM-MoE specific & Foundation of SimAI's collective model; context for two-tier bandwidth \\
+Megatron-LM~\cite{megatron} & Combining TP, PP, DP efficiently & Measurements on GPU clusters & Dense models only & Why TP stays in a host; why per-GPU compute stops scaling at large TP \\
+HPN~\cite{hpn} & Data-center network for LLM training & Production deployment & Not the focus & The 8-GPU, NIC-per-GPU host that our simulations model \\
+DeepSeek-V3~\cite{deepseekv3} & Efficient MoE training & Production training system & EP instead of TP; overlapped all-to-all & Motivates our TP control and overlap experiments \\
+Odin~\cite{odin} & Congestion control under all-to-all & Packet-level transport behavior & Central focus & Effects our analytical model omits (\S\ref{sec:limits}) \\
+\bottomrule
+\end{tabularx}
+\caption{Positioning of this project. The comparisons are conceptual, not new benchmark results.}
+\label{tab:position}
+\end{table*}
+
+%% ===================================================================
+\section{Technical Approach and Design}\label{sec:design}
+
+\subsection{Overview}
+Figure~\ref{fig:pipeline} shows our pipeline. AICB turns a model and parallel configuration into a \emph{workload}: for every layer it lists the forward, input-gradient, and weight-gradient computations and the collective each one triggers (type, group, bytes). We correct the workload (\S\ref{sec:design-workload}), fill in computation times from a FLOP model calibrated against the paper (\S\ref{sec:design-compute}), and run SimAI-Analytical with a given network (\S\ref{sec:design-net}). The simulator returns the iteration time and its breakdown into computation, pipeline bubble, and exposed TP, DP, expert-DP, and EP communication. Reference values come from digitizing the paper's figures.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=4.2mm and 4.6mm,
+  box/.style={draw, rounded corners=2pt, align=center, font=\scriptsize, minimum height=9mm, inner sep=2.5pt, fill=#1},
+  box/.default=white,
+  arr/.style={-{Stealth[length=2mm]}, semithick},
+  lbl/.style={font=\tiny\itshape, align=center}]
+\node[box=blue!6] (cfg) {Model + parallel\\config (TP, PP, EP,\\batch, sequence)};
+\node[box=blue!6, right=of cfg] (aicb) {AICB workload\\generator\\(patched: no GPU)};
+\node[box=orange!12, right=of aicb] (fix) {Workload corrections\\optimizer all-gather $\rightarrow$ DP\\TP=1 no-ops removed\\hidden size 2,048};
+\node[box=orange!12, right=of fix] (comp) {Compute filling\\$t = \mathrm{FLOPs}/R$\\(optional skew,\\$\pm$25\% scale)};
+\node[box=blue!6, right=of comp] (sim) {SimAI-Analytical\\NVLink 360~GB/s, NIC\\12.5--50~GB/s, host size,\\overlap ratios};
+\node[box=orange!12, right=of sim] (an) {Iteration time\\and breakdown\\$\rightarrow$ analysis,\\figures};
+\node[box=orange!12, below=7mm of comp] (cal) {Single-point calibration:\\fit $R$ per GPU to the\\100\gbit{} bar of Fig.~10};
+\node[box=gray!12, left=of cal] (dig) {Digitized paper\\values (Figs.~10, 11(b))};
+\node[box=gray!12, left=of dig] (paper) {SimAI paper\\PDF};
+\draw[arr] (cfg) -- (aicb); \draw[arr] (aicb) -- (fix); \draw[arr] (fix) -- (comp);
+\draw[arr] (comp) -- (sim); \draw[arr] (sim) -- (an);
+\draw[arr] (paper) -- node[lbl,above]{script} (dig);
+\draw[arr] (dig) -- (cal);
+\draw[arr] (cal) -- node[lbl,right]{$R$ frozen} (comp);
+\draw[arr, dashed] (dig.south) -- ++(0,-3.5mm) -| node[lbl,pos=0.3,below]{reference for replication error} (an.south);
+\end{tikzpicture}
+\caption{Simulation pipeline. Blue: public tools (pinned versions). Orange: our code. Gray: inputs taken from the paper. Only one bar per GPU type is used for calibration; every other paper value is a test.}
+\label{fig:pipeline}
+\end{figure*}
+
+\subsection{Network model}\label{sec:design-net}
+Figure~\ref{fig:topo} shows the modeled cluster. Each host has $g$ GPUs on an NVSwitch and one NIC per GPU, the configuration of HPN~\cite{hpn} and of the paper's case studies. SimAI-Analytical does not simulate packets. For a collective of $S$ bytes among $n$ ranks it charges
+\[
+T = c \cdot \frac{S}{\eta \cdot B_{\mathrm{bus}}} \cdot \frac{n-1}{n}, \qquad c = \begin{cases}2 & \text{all-reduce}\\ 1 & \text{otherwise,}\end{cases}
+\]
+where $B_{\mathrm{bus}}$ is a bus bandwidth chosen per group and $\eta$ is an efficiency factor from SimAI's bundled tables. Messages under 1~MB get a fixed latency instead. We read the source to determine $B_{\mathrm{bus}}$ for each group type. A TP or EP group that fits in one host uses NVLink. A DP group, or an EP group that spans hosts, is limited by the NICs, and the members of the group that share a host pool their NICs. A DP group with $g/\mathrm{TP}$ members per host therefore uses $g/\mathrm{TP}$ NICs, which is why larger hosts speed up DP even at a fixed TP size. For an EP group that spans hosts, the all-to-all model accounts separately for the intra-host (NVLink) and inter-host (NIC) parts, so no workload splitting is needed. We set NVLink to the 360~GB/s bus bandwidth of SimAI's own example for both GPUs (both use NVLink~4; the 900~GB/s often quoted for H100 is the bidirectional link rate, not achievable collective bandwidth). We model 100/200/400\gbit{} per GPU as 12.5/25/50~GB/s per NIC. Everything above the NIC (ToR, spine, routing) is treated as non-blocking, and there is no queuing, congestion, or loss. This is the main abstraction we inherit (\S\ref{sec:limits}).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1mm,y=1mm,
+  gpu/.style={draw, fill=blue!10, minimum width=5mm, minimum height=4mm, inner sep=0, font=\tiny},
+  nic/.style={draw, fill=orange!20, minimum width=5mm, minimum height=2.5mm, inner sep=0, font=\tiny},
+  sw/.style={draw, fill=gray!15, minimum height=3.5mm, font=\tiny, inner sep=1pt}]
+\foreach \h/\x in {0/0, 1/40} {
+  \draw[rounded corners=1.5pt, dashed] (\x-2,-11) rectangle (\x+34,17);
+  \node[font=\tiny, anchor=west] at (\x-1.5,15) {Host \h\ ($g$ GPUs)};
+  \node[sw, minimum width=33mm] at (\x+16,9) {NVSwitch: 360~GB/s bus bw};
+  \foreach \i in {0,...,3} {
+    \node[gpu] (g\h\i) at (\x+3+\i*8.6,3) {GPU};
+    \node[nic] (n\h\i) at (\x+3+\i*8.6,-8) {NIC};
+    \draw (g\h\i.north) -- ++(0,2.6);
+    \draw (g\h\i.south) -- (n\h\i.north);
+  }
+}
+\node[sw, minimum width=74mm] (fab) at (36,-19) {Scale-out fabric (modeled as non-blocking): 100--400 Gbit/s per NIC};
+\foreach \h in {0,1} \foreach \i in {0,...,3} \draw (n\h\i.south) -- (n\h\i.south |- fab.north);
+\draw[blue!70!black, thick] (-2,19) -- (34,19) node[midway, above, font=\tiny, text=blue!70!black] {TP group / EP $\le g$: all-to-all on NVSwitch};
+\draw[red!70!black, thick] (-2,23.5) -- (74,23.5) node[midway, above, font=\tiny, text=red!70!black] {DP, expert-DP, EP $> g$: traffic crosses NICs};
+\end{tikzpicture}
+\caption{Two-tier network modeled in all experiments (two hosts shown). The design question is which collectives land on which tier.}
+\label{fig:topo}
+\end{figure}
+
+\subsection{Workload model and corrections}\label{sec:design-workload}
+We use the AICB version pinned with the SimAI release. Checking its output against the model dimensions revealed two problems that make the public tools disagree with the paper, plus one problem specific to MoE.
+
+\textbf{Optimizer all-gather group.} With Megatron's distributed optimizer, each DP rank updates a shard of the parameters, and the shards are then all-gathered across the \emph{DP} group. The pinned AICB records this all-gather in a field that SimAI assigns to the TP group, so it ran on NVLink. Moving it to the DP group raises the GPT-3 DP time at 100\gbit{} from 0.85~s to 1.281~s, within 1.0\% of the paper's 1.295~s, without any tuning.
+
+\textbf{DeepSeek dimensions.} AICB's \texttt{deepseek16} preset sets the hidden size to 10,944, which is DeepSeek-V2-Lite's dense FFN width; the actual hidden size is 2,048~\cite{deepseekv2}. All-to-all messages scale with the hidden size, so the preset would inflate them $5.3\times$. We pass 2,048.
+
+\textbf{TP $=1$ for MoE.} AICB emits TP collectives even when TP $=1$, which makes SimAI-Analytical overflow. These are no-ops, so we remove them. We also patched one line of AICB so that it generates MoE workloads without a GPU (\texttt{patches/aicb\_no\_aiob.patch}).
+
+\subsection{Computation model without GPUs}\label{sec:design-compute}
+SimAI's computation profiler (AIOB) needs the target GPU, which we do not have. Without it, AICB writes a 1~ns placeholder for every computation. We instead count each layer's matrix-multiply FLOPs analytically (backward $=2\times$ forward) and divide by an effective per-GPU throughput $R$. To avoid fitting the result we test, we calibrate $R$ on a \emph{single} point per GPU type: the computation segment of the paper's 100\gbit{} Figure~10 bar. That segment is identical across the three bandwidths in the paper (within 0.002~s), so it is a property of the GPU, not of the network. The paper draws no separate bubble, so $R$ is fitted to our computation plus pipeline bubble, and then frozen for every other run. This gives $R=164$~TFLOP/s (H100) and 35~TFLOP/s (H20). These are fitted parameters that absorb non-matmul time and the bubble, not measured efficiencies. DeepSeek reuses the same $R$, so absolute DeepSeek times are an approximation, and we compare relative quantities.
+
+\subsection{MoE extension design}\label{sec:design-moe}
+We chose DeepSeek-V2-Lite~\cite{deepseekv2} (15.7B parameters, 2.4B active; 27 layers, 64 routed experts with top-6 routing plus 2 shared experts) because its configuration is public, AICB supports it, and it fits in memory at every configuration we test (9--19~GB of model state per GPU). We use sequence length 4,096, micro-batch 1, TP $=1$, and PP $=1$, as DeepSeek trains with EP instead of TP~\cite{deepseekv3}. The design isolates the network effect with four controls:
+\begin{itemize}
+\item \emph{EP sweep (8, 16, 32, 64) on 8-GPU hosts.} This moves the all-to-all between tiers. The fraction of a rank's all-to-all bytes that stays in its host is $(g-1)/(\mathrm{EP}-1)$: 100\%, 47\%, 23\%, and 11\%.
+\item \emph{Tokens per GPU.} The global batch is fixed at 1,024 sequences. On 1,024 GPUs each GPU processes 4,096 tokens; on 256 GPUs it processes 16,384. This changes the ratio of all-to-all traffic (proportional to tokens) to expert-gradient traffic (proportional to parameters).
+\item \emph{Host size (8, 16, 32 GPUs) and a TP control (TP 1, 2, 4 at EP 16).} These test the scale-up question and DeepSeek's EP-over-TP practice.
+\item \emph{Stress scenarios.} Expert-load skew (the slowest rank receives $1.5\times$ or $2\times$ the mean tokens), $\pm$25\% computation time, and computation-communication overlap of 0, 50\%, or 80\% for DP and EP traffic.
+\end{itemize}
+GPT-3 is always the paper's configuration (\S\ref{sec:impl}), rerun under the same GPU, bandwidth, and overlap as the MoE point it is compared with. We therefore compare the \emph{design guidance} each model produces, not the two workloads' absolute speeds.
+
+%% ===================================================================
+\section{Implementation and Experimentation}\label{sec:impl}
+
+\paragraph{Toolchain.} SimAI is a git submodule pinned at commit \texttt{a57d765}, with AICB at \texttt{23eec3c}~\cite{simai-code,aicb}. We built only the analytical backend. Our own code is about 1,300 lines of Python in three layers. \texttt{simtools/} holds every parameter and assumption in one file, plus AICB generation, the workload corrections, the FLOP model, the calibration, and a wrapper that runs SimAI and parses its output. \texttt{experiments/} has one script per study. \texttt{analysis/} digitizes the paper, checks memory, compares host sizes, and draws every figure.
+
+\paragraph{GPT-3 configuration.} GPT-3 175B~\cite{gpt3} runs on 1,024 GPUs with TP $=8$, PP $=8$, sequence length 2,048, and micro-batch 1 (paper Table~3). The paper does not report the global batch. We use 64 because it gives the TP time closest to the paper's (0.096~s vs.\ 0.089~s on H100), and Appendix~\ref{app:sens} shows that batches of 32--256 change the predicted bandwidth gains by at most 2.3 percentage points. Figure~11(b) does not state its bandwidth, so we use the production choices from \S5.1 of the paper (400\gbit{} for H100, 200\gbit{} for H20) and rerun at 100 and 200\gbit{} as a sensitivity.
+
+\paragraph{Data collection.} The reference values come from the paper's figures. A script reads bar heights from the PDF's embedded raster images (\texttt{analysis/digitize\_*.py}). The reading uncertainty is $\pm$0.007~s (H100) and $\pm$0.02~s (H20) for Figure~10, and $\pm$0.003 (normalized) for Figure~11(b). Table~\ref{tab:campaign} lists the experiments. Each run's raw SimAI output is kept in \texttt{results/raw/} (690 files), and tidy tables in \texttt{results/} are derived from them by script.
+
+\begin{table}[t]
+\centering\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}lLr@{}}
+\toprule
+Study & Swept parameters & Runs \\
+\midrule
+Fig.~10 (GPT-3) & bandwidth 100/200/400; + batch 32--256, $\pm$25\% compute, DP overlap & 64 \\
+Fig.~11(b) (GPT-3) & host 8--64, TP 8/16/32; + bandwidth 100/200, $\pm$25\% compute, TP efficiency & 198 \\
+MoE bandwidth $\times$ EP & 1,024/256 GPUs, EP 8--64, 100/200/400; + skew, $\pm$25\% compute & 144 \\
+MoE host $\times$ EP & host 8/16/32, EP 8--64, 200/400 & 36 \\
+MoE TP control & TP 1/2/4 at EP 16 & 6 \\
+Overlap (both models) & DP and EP overlap 0/0.5/0.8; 200/400 & 242 \\
+\midrule
+Total & H100 and H20 in every study & 690 \\
+\bottomrule
+\end{tabularx}
+\caption{Experiment campaign. Bandwidths are per GPU in Gbit/s.}
+\label{tab:campaign}
+\end{table}
+
+\paragraph{Correctness checks.} Besides the replication itself (\S\ref{sec:repl}), we checked that model state fits in GPU memory in every configuration (\texttt{analysis/memory\_check.py}; all fit in 80~GB H100 and 96~GB H20), that DP communication times match the paper within 1.3\% at every Figure~10 point. When we added the overlap experiment, its zero-overlap points reproduced all 32 corresponding earlier results exactly in a freshly built environment.
+
+\paragraph{Reproducibility.} \texttt{run\_all.sh} rebuilds every workload, reruns all 690 simulations, and redraws all figures. It needs no GPU and no PyTorch, and it takes about 70 minutes on a laptop CPU. SimAI officially supports Linux, so the repository includes a Docker environment for macOS and Windows and a 5-minute demo that builds SimAI from source and reruns a subset of the experiments. Its outputs match the committed results. Appendix~\ref{app:repro} lists the commands.
+
+%% ===================================================================
+\section{Evaluation and Analysis}\label{sec:eval}
+
+\paragraph{Metrics.} The primary metric is simulated \emph{iteration time} $T$, with its breakdown. The bandwidth question uses the \emph{fractional time saved} by an upgrade, $1 - T_{400}/T_{200}$, which is how the paper reports its 19\%, 11\%, and 6\%. The host-size question uses the change in $T$ from 8- to 32-GPU hosts at the same GPU and bandwidth. Replication error is $(T_{\mathrm{ours}}-T_{\mathrm{paper}})/T_{\mathrm{paper}}$. Every MoE vs.\ GPT-3 comparison holds GPU type, per-GPU bandwidth, host size, and overlap equal.
+
+\subsection{RQ1: Replicating the paper}\label{sec:repl}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.49\textwidth]{fig10_replication.pdf}\hfill
+\includegraphics[width=0.49\textwidth]{fig11b_replication.pdf}
+\caption{Left: GPT-3 175B iteration time, paper (digitized SimAI bars) vs.\ ours; only the 100\gbit{} computation segment was calibrated. Right: Figure~11(b), iteration time normalized to TP 8 on 8-GPU hosts; bars are ours, black ticks are the paper.}
+\label{fig:repl}
+\end{figure*}
+
+\begin{table}[t]
+\centering\footnotesize
+\begin{tabular}{@{}llrrrl@{}}
+\toprule
+GPU & Gbit/s & Paper (s) & Ours (s) & Error & \\
+\midrule
+H100 & 100 & 2.350 & 2.349 & $-$0.1\% & (cal.) \\
+H100 & 200 & 1.703 & 1.708 & +0.3\% & \\
+H100 & 400 & 1.380 & 1.388 & +0.5\% & \\
+H20 & 100 & 5.904 & 5.890 & $-$0.2\% & (cal.) \\
+H20 & 200 & 5.258 & 5.249 & $-$0.2\% & \\
+H20 & 400 & 4.935 & 4.929 & $-$0.1\% & \\
+\midrule
+\multicolumn{2}{@{}l}{Time saved} & Paper & Ours & & \\
+\multicolumn{2}{@{}l}{H100 200$\rightarrow$400} & 19\% & 18.8\% & & \\
+\multicolumn{2}{@{}l}{H20 100$\rightarrow$200} & 11\% & 10.9\% & & \\
+\multicolumn{2}{@{}l}{H20 200$\rightarrow$400} & 6\% & 6.1\% & & \\
+\bottomrule
+\end{tabular}
+\caption{Figure~10 replication. ``cal.'' marks the calibration point (computation only; communication is not tuned).}
+\label{tab:fig10}
+\end{table}
+
+\paragraph{Figure~10: bandwidth.} Table~\ref{tab:fig10} and Figure~\ref{fig:repl} (left) show that all four uncalibrated points are within 0.5\% of the paper, and the three gains that drove the paper's host design are reproduced within 0.2 percentage points. DP communication is within 1.3\% at every point. TP time matches the paper on H100 (within 7\%) but is 36\% higher on H20 (0.096 vs.\ 0.070~s). The paper gives the two GPUs different TP times although they have the same NVLink, which the public model cannot produce. TP is under 2\% of H20 iteration time, so this does not affect any conclusion.
+
+This agreement is \emph{conditional}. Once computation is fixed, the bandwidth trend comes from DP time scaling as $1/$bandwidth, which the simulator does by construction. What the replication establishes is that the public tools, with the corrections of \S\ref{sec:design-workload}, reproduce the paper's communication volumes, and with them its host-design conclusion. The conclusion is robust to computation error but not to overlap. Varying computation by $\pm$25\% moves the H20 200$\rightarrow$400 gain within 5.0--7.8\%. Hiding half of the DP traffic behind computation halves it to 3.2\%.
+
+\paragraph{Figure~11(b): host size and TP.} The paper reports two findings. The first, that larger hosts are faster at a fixed TP, holds in all our runs, because DP ranks sharing a host pool their NICs. Its magnitude does not reproduce. Going from 8- to 64-GPU hosts at TP 8 cuts H100 time by 20\% in our runs but by 66\% in the paper, and even at 100\gbit{} we obtain 48\%. The paper's Figure~11 configuration must be considerably more communication-bound than its Figure~10 configuration, and the published text does not say how. The second finding, that a larger TP on a larger host can be slower, holds for H100 (TP 32 on a 32-GPU host is 9\% slower than TP 8) but not for H20, where TP 32 is slightly faster. A larger TP reduces the DP size, raises the number of micro-batches, and shrinks the pipeline bubble. With $\pm$25\% computation, the TP 8 vs.\ TP 16 ranking on 16-GPU H100 hosts flips.
+
+\emph{Diagnosis.} If per-GPU computation time stops decreasing beyond TP 8 (kernel efficiency $\propto 8/\mathrm{TP}$, as small matrix shards make GEMMs inefficient~\cite{megatron}), the ranking TP 8 $<$ TP 16 $<$ TP 32 appears at every host size for both GPUs, as in the paper (Appendix~\ref{app:sens}). The paper's TP guidance therefore rests on measured kernel efficiency at small shards, which SimAI's GPU profiler captures and FLOP-proportional timing does not. This is our inference, not a statement in the paper. We count Figure~11(b) as reproduced in direction for host size, and as reproduced for TP only under that efficiency assumption.
+
+\subsection{RQ2: Does MoE need more scale-out bandwidth?}\label{sec:moe-bw}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.49\textwidth]{moe_bandwidth_gain.pdf}\hfill
+\includegraphics[width=0.49\textwidth]{moe_breakdown.pdf}
+\caption{Left: iteration time saved by doubling per-GPU bandwidth from 200 to 400\gbit{}, DeepSeek-V2-Lite vs.\ GPT-3 175B (dashed). Right: H100 breakdown at 200\gbit{}. ``Expert DP'' is gradient synchronization of expert parameters across the expert-data-parallel group.}
+\label{fig:moe}
+\end{figure*}
+
+\paragraph{Few tokens per GPU.} With 4,096 tokens per GPU (1,024 GPUs), doubling bandwidth from 200 to 400\gbit{} saves 9--10\% for H20 and 25--26\% for H100, compared with 6.1\% and 18.8\% for GPT-3 (Figure~\ref{fig:moe}, left). The gain barely depends on EP. The breakdown (right) explains why. At EP 8 the all-to-all stays on NVSwitch, but each GPU holds 8 experts whose gradients must be synchronized over the NICs (expert DP). As EP grows, the all-to-all moves onto the NICs while the expert-gradient traffic shrinks, and the two effects nearly cancel. Network demand stays high at every EP size; only its source changes.
+
+\paragraph{Many tokens per GPU.} With 16,384 tokens per GPU (256 GPUs), the all-to-all dominates, and our original hypothesis holds. The H20 gain rises from 2.8\% at EP 8 (all-to-all inside the host) to 5.5\%, 6.8\%, and 7.4\% as only 47\%, 23\%, and 11\% of all-to-all bytes stay inside the host. On H100 it rises from 10.6\% to 22.6\%.
+
+\paragraph{Answer.} ``200\gbit{} is enough for H20'' still holds for MoE when each GPU processes many tokens and EP fits in a host. Extra bandwidth is worth more than for GPT-3 when tokens per GPU are few or EP crosses hosts. \S\ref{sec:robust} tests how far this survives overlap.
+
+\subsection{RQ3: Does MoE need larger NVSwitch hosts?}\label{sec:moe-host}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.82\textwidth]{moe_hostsize.pdf}
+\caption{Host-size benefit at equal GPU type and bandwidth (1,024 GPUs). Each line is normalized to its own 8-GPU-host time. Colored: DeepSeek-V2-Lite at each EP size. Dashed: GPT-3 at TP 8. Dotted: GPT-3 with the best TP at each host size.}
+\label{fig:host}
+\end{figure*}
+
+Figure~\ref{fig:host} compares the two models at the same GPU and bandwidth (\texttt{results/hostsize\_compare.csv}). Comparing the best configuration at each host size, going from 8- to 32-GPU hosts saves 31.5\% for DeepSeek vs.\ 28.6\% for GPT-3 on H100 at 200\gbit{}, 16.4\% vs.\ 17.5\% at 400\gbit{}, and 11.2\% vs.\ 13.9\% on H20. \emph{Larger hosts help MoE about as much as GPT-3, not more.} Our presentation stated the opposite. That comparison mixed bandwidths (MoE at 200\gbit{}, GPT-3 at 400\gbit{}), and we corrected it after the presentation. In both models a 16-GPU host at 200\gbit{} is about as fast as an 8-GPU host at 400\gbit{} (DeepSeek 0.743 vs.\ 0.741~s; GPT-3 1.371 vs.\ 1.388~s), so scale-up and scale-out are substitutes in this model.
+
+What MoE changes is \emph{which} group the host should contain. The per-EP benefit ranges from 19\% (EP 64) to 37\% (EP 8) on H100 at 200\gbit{}. On 8-GPU hosts all EP sizes are within 9\% of each other, but on 32-GPU hosts the EP sizes that fit in one host (8--32) are 14--15\% faster than EP 64. The paper's guideline to size the host for the largest latency-sensitive group carries over, with the EP group in place of the TP group.
+
+\subsection{RQ4: Robustness}\label{sec:robust}
+
+\paragraph{TP control.} At EP 16 and 200\gbit{}, TP 2 and TP 4 are 8\% and 22\% slower than TP 1 on H100. Each EP group then spans more GPUs, and more all-to-all traffic crosses hosts. This supports DeepSeek's practice of using EP instead of TP~\cite{deepseekv3}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{moe_skew.pdf}
+\caption{Slowdown when the slowest EP rank receives 1.5$\times$ or 2$\times$ the mean number of tokens (1,024 GPUs, 200\gbit{}).}
+\label{fig:skew}
+\end{figure}
+
+\paragraph{Expert-load skew.} AICB assumes every expert receives the same number of tokens. Scaling the slowest rank's expert computation and all-to-all bytes by a max/mean load factor (Figure~\ref{fig:skew}) slows H100 iterations by 11--28\% (factor 1.5) and 22--56\% (factor 2), and the slowdown grows with EP. Balanced-load results are therefore optimistic, more so at large EP. Skew changes the bandwidth gain only slightly (H20 200$\rightarrow$400: 7.2--10.2\% at factor 2 vs.\ 9.1--9.8\% balanced). The bandwidth conclusion is insensitive to skew, but the choice of EP is not: under skew, small EP becomes relatively more attractive. This is a scaled scenario, not a bound on real performance.
+
+\paragraph{Computation time.} With computation varied by $\pm$25\%, the H20 gain at 1,024 GPUs spans 7.6--12.3\% for DeepSeek vs.\ 5.0--7.8\% for GPT-3. The MoE-over-dense ranking is preserved.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.82\textwidth]{overlap_gain.pdf}
+\caption{Time saved by 200$\rightarrow$400\gbit{} under computation-communication overlap. ``DP'' overlap hides DP and expert-DP gradient traffic; ``EP'' overlap hides the all-to-all. Bars span EP 8--64 for DeepSeek; the black tick is GPT-3 at the same DP overlap.}
+\label{fig:overlap}
+\end{figure*}
+
+\begin{table}[t]
+\centering\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{H100, 1,024 GPUs} & \multicolumn{2}{c}{H20, 1,024 GPUs} & H20, 256 \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(l){6-6}
+Overlap (DP, EP) & MoE & GPT-3 & MoE & GPT-3 & MoE \\
+\midrule
+none & 25.5--26.2 & 18.8 & 9.1--9.8 & 6.1 & 2.8--7.4 \\
+50\%, 50\% & 17.2--18.1 & 11.5 & 5.0--5.5 & 3.2 & 1.5--4.0 \\
+80\%, 80\% & 8.6--9.4 & 5.4 & 2.1--2.4 & 1.4 & 0.6--1.7 \\
+0, 80\% & 15.2--26.8 & 18.8 & 4.3--9.9 & 6.1 & 2.2--2.9 \\
+80\%, 0 & 9.0--22.5 & 5.4 & 2.3--7.4 & 1.4 & 0.6--7.1 \\
+\bottomrule
+\end{tabular}
+\caption{Time saved (\%) by 200$\rightarrow$400\gbit{}. MoE values span EP 8--64. GPT-3 uses the same DP overlap and has no EP traffic.}
+\label{tab:overlap}
+\end{table}
+
+\paragraph{Overlap.} All earlier runs use SimAI's default of zero overlap, but production MoE systems hide much of the all-to-all behind computation~\cite{deepseekv3}. SimAI-Analytical models overlap as a fixed fraction $r$ of a group's communication that is hidden, leaving $(1-r)$ exposed. We reran the MoE bandwidth sweep and GPT-3 with DP and EP overlap of 0, 0.5, and 0.8 (Figure~\ref{fig:overlap}, Table~\ref{tab:overlap}). Three results stand out.
+\begin{itemize}
+\item \emph{The few-tokens result holds at matched overlap.} At 1,024 GPUs, when both models hide the same share of communication, MoE still gains 1.4--1.7$\times$ as much as GPT-3 from 200$\rightarrow$400\gbit{} on both GPUs (e.g., H20 5.0--5.5\% vs.\ 3.2\% at 50\%). The one exception is when the all-to-all is mostly hidden but gradient traffic is not (EP 80\%, DP 0): at EP 64 the H20 gain falls to 4.3\%, below GPT-3's 6.1\%.
+\item \emph{The EP-placement trend depends on exposed all-to-all.} At 256 GPUs, the H20 gain rises from 2.8\% to 7.4\% with EP when nothing is hidden. With 80\% EP overlap it stays flat at 2.2--2.9\%. The ``EP crossing hosts needs bandwidth'' conclusion holds only for systems that cannot hide the all-to-all.
+\item \emph{The traffic-shift explanation is confirmed.} At EP 8, where the all-to-all is on NVSwitch, EP overlap leaves the H20 gain unchanged (9.8\% to 9.9\%), and DP overlap cuts it to 2.3\%. The bandwidth-sensitive traffic at small EP is expert-gradient synchronization, as Figure~\ref{fig:moe} (right) indicates.
+\end{itemize}
+Overlap makes extra bandwidth worth less for both models, so the paper's ``200\gbit{} is enough for H20'' becomes \emph{more} defensible, for MoE as well.
+
+\subsection{Limitations}\label{sec:limits}
+(1)~Computation is FLOP-proportional with one fitted throughput per GPU. It ignores memory-bound operations and kernel efficiency changes with TP or expert size, which is exactly what limited the Figure~11(b) replication. (2)~DeepSeek reuses GPT-3's calibrated throughput, so its absolute times are approximate. We draw conclusions only from relative quantities. (3)~SimAI-Analytical models no congestion, queuing, incast, or topology above the NIC. All-to-all traffic is prone to these effects~\cite{odin}, so our MoE communication times are optimistic. We did not run SimAI's packet-level (ns-3) backend or compare congestion-control schemes such as DCQCN and HPCC. (4)~Overlap is a fixed hidden fraction. The model does not check that enough computation exists to hide the traffic, and DP overlap also hides the optimizer all-gather. (5)~Load skew is a scaling heuristic, not measured routing statistics. (6)~The Figure~10 batch size and the Figure~11 bandwidth are not reported in the paper, so we chose them and tested their sensitivity. (7)~We validate against the paper's simulated values, not against hardware. Agreement shows that the public tools match the paper, not that either matches a real cluster.
+
+%% ===================================================================
+\section{Teamwork and Project Management}\label{sec:team}
+
+\paragraph{Team and plan.} We worked as Group 5 (Yiheng Fan and Ying Xiong) and submitted our team and a project proposal (October 14) using the course's LaTeX template. Both members revised the proposal. Ying's revisions defined the per-member roles and cross-checking plan, added the MoE pipeline and scale controls (the 256-GPU run), added the all-to-all modeling check, and stated the Figure~11 assumptions. The proposal planned for every result to be produced by one member and checked by the other, and for both members to present.
+
+\paragraph{Contributions.} Table~\ref{tab:team} summarizes who did what. Yiheng led the implementation: building the toolchain, the simulation and analysis code, running the experiments, the demo, and the repository. Ying acted as reviewer and verifier. She checked the code and configurations (parallel group sizes, message sizes, bandwidth units), compared results against the paper's figures and our expectations, and proposed changes. She also wrote the presentation script. We decided the experiment design and interpreted the results in joint discussions, and each of us presented half of the talk (November 17).
+
+\begin{table}[t]
+\centering\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}lLL@{}}
+\toprule
+Work item & Yiheng Fan & Ying Xiong \\
+\midrule
+Proposal & topic, related work, initial plan & roles, controls, Fig.~11 assumptions \\
+Design decisions & joint discussion & joint discussion \\
+Toolchain and code & built and implemented & reviewed, suggested changes \\
+Experiments & ran all sweeps & verified results against the paper \\
+Demo and repository & built and documented & --- \\
+Presentation & slides, presented 1st half & script and slides, presented 2nd half \\
+Report & drafted & reviewed \\
+\bottomrule
+\end{tabularx}
+\caption{Division of work.}
+\label{tab:team}
+\end{table}
+
+\paragraph{Process and timeline.} We kept all code, results, the proposal, and the slides in a shared GitHub repository. Milestones: proposal (Oct.~14); toolchain, replication, and MoE study (Nov.~12); slides, script, and demo (Nov.~13); presentation (Nov.~17); post-presentation corrections and the overlap study (Nov.~27); report (Dec.~8). Two deviations from the plan are worth recording. First, only one machine ran the full pipeline. Instead of independently rerunning subsets as planned, the second member reviewed configurations and checked the outputs. Second, we cut the optional packet-level congestion study (proposal \S5) for time and replaced it with the cheaper overlap study, which addressed a more likely threat to the MoE conclusion. A review of our own slides after the presentation found the mixed-bandwidth host-size comparison, which we corrected (\S\ref{sec:moe-host}).
+
+%% ===================================================================
+\section{Conclusion}\label{sec:concl}
+The public SimAI and AICB reproduce the paper's network-bandwidth study almost exactly once two workload details are fixed and computation is calibrated at one point. They reproduce the direction but not the magnitude of the host-size study, and the paper's TP guidance depends on kernel efficiency that FLOP-proportional timing omits. For MoE, the H20 ``200\gbit{} is enough'' guidance survives when each GPU processes many tokens and EP stays inside a host. Extra bandwidth is worth more than for dense models when tokens per GPU are few, even with overlap. EP groups crossing hosts raise bandwidth demand only when the all-to-all cannot be hidden. Larger hosts help both models about equally, but for MoE they should be sized to hold the EP group. The most valuable next step is a packet-level check of the all-to-all under congestion, which our analytical model cannot capture.
+
+\paragraph{AI-use disclosure.} OpenAI Codex and Anthropic's Claude assisted with the proposal, as disclosed there. For the project itself, Claude wrote most of the simulation and analysis code at our direction, ran the experiments, digitized the paper's figures, and helped draft and revise this report. We chose the research questions and experiments, directed and reviewed each step, checked the code, results, and text, and take responsibility for all content.
+
+\bibliographystyle{plain}
+\bibliography{bibs}
+
+\clearpage
+\appendix
+\section{Supplementary Material}
+
+\subsection{Sensitivity results}\label{app:sens}
+
+\begin{table}[h]
+\centering\footnotesize
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{H100} & \multicolumn{2}{c}{H20} \\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+Setting & 100$\rightarrow$200 & 200$\rightarrow$400 & 100$\rightarrow$200 & 200$\rightarrow$400 \\
+\midrule
+Paper & --- & 19 & 11 & 6 \\
+Batch 32 & 27.8 & 19.2 & 11.0 & 6.2 \\
+Batch 64 (used) & 27.3 & 18.8 & 10.9 & 6.1 \\
+Batch 128 & 26.5 & 18.0 & 10.7 & 6.0 \\
+Batch 256 & 25.1 & 16.7 & 10.5 & 5.8 \\
+Compute $\times$0.75 & 30.4 & 21.8 & 13.4 & 7.8 \\
+Compute $\times$1.25 & 24.8 & 16.5 & 9.1 & 5.0 \\
+DP overlap 0.5 & 18.8 & 11.5 & 6.1 & 3.2 \\
+\bottomrule
+\end{tabular}
+\caption{GPT-3 Figure~10 bandwidth gains (\% time saved) under the unreported or uncertain inputs. ``Compute $\times$0.75'' means 25\% less computation time.}
+\label{tab:app-fig10}
+\end{table}
+
+\begin{table}[h]
+\centering\footnotesize
+\begin{tabular}{@{}rrrrrr@{}}
+\toprule
+& & \multicolumn{2}{c}{H100 (400\gbit{})} & \multicolumn{2}{c}{H20 (200\gbit{})} \\
+\cmidrule(lr){3-4}\cmidrule(l){5-6}
+Host & TP & Ours & Paper & Ours & Paper \\
+\midrule
+8 & 8 & 1.000 & 0.976 & 1.000 & 0.956 \\
+16 & 8 & 0.885 & 0.670 & 0.939 & 0.759 \\
+16 & 16 & 0.879 & 0.982 & 0.893 & 0.960 \\
+32 & 8 & 0.827 & 0.441 & 0.908 & 0.611 \\
+32 & 16 & 0.825 & 0.696 & 0.864 & 0.775 \\
+32 & 32 & 0.903 & 0.996 & 0.861 & 0.996 \\
+64 & 8 & 0.798 & 0.332 & 0.893 & 0.406 \\
+64 & 16 & 0.798 & 0.496 & 0.850 & 0.622 \\
+64 & 32 & 0.879 & 0.691 & 0.849 & 0.800 \\
+\bottomrule
+\end{tabular}
+\caption{Figure~11(b), iteration time normalized to TP 8 on 8-GPU hosts. The ranking under the $8/\mathrm{TP}$ kernel-efficiency assumption is in the repository's \texttt{results/} folder.}
+\label{tab:app-fig11}
+\end{table}
+
+\subsection{Reproducing the results}\label{app:repro}
+{\footnotesize
+\begin{verbatim}
+git clone --recursive \
+  https://github.com/Yiheng03/cs514-ai-cluster-networking
+cd cs514-ai-cluster-networking
+(cd third_party/SimAI/aicb && \
+   git apply ../../../patches/aicb_no_aiob.patch)
+(cd third_party/SimAI && \
+   ./scripts/build.sh -c analytical)
+pip install numpy pandas matplotlib pillow
+sh run_all.sh          # ~70 min, CPU only
+# quick check in Docker (~5 min): see demo/README.md
+\end{verbatim}
+}
+Each experiment can also be run alone (\texttt{python3 experiments/<name>.py}); \texttt{simtools/config.py} lists every parameter.
+
+\end{document}

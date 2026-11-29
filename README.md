@@ -4,6 +4,9 @@
 
 Fall 2026 course project by **Yiheng Fan** and **Ying Xiong**.
 
+**Final report:** [`report/CS514_Final_Report.pdf`](report/CS514_Final_Report.pdf)
+(LaTeX source in `report/`).
+
 We reproduce the SimAI paper's GPT-3 175B bandwidth and tensor-parallelism case
 studies (Figures 10 and 11(b)) with the public SimAI-Analytical simulator and
 AICB workload generator, then study a DeepSeek-V2-Lite MoE training workload.
@@ -18,7 +21,7 @@ AICB workload generator, then study a DeepSeek-V2-Lite MoE training workload.
 | H20 time saved 100→200 / 200→400 | 11% / 6% | 10.9% / 6.1% |
 
 Only the 100 Gbit/s computation segment is calibrated; every other point is a
-prediction. Figure 11(b) reproduces only in direction (see the report).
+prediction. Figure 11(b) reproduces only in direction (see the report, Section 5.1).
 For DeepSeek, the H20 200→400 Gbit/s gain is 9–10% at 4K tokens/GPU (vs. 6% for
 GPT-3) and 3–7% at 16K tokens/GPU, rising as EP groups leave the host.
 At the same GPU and bandwidth, growing the host from 8 to 32 GPUs helps MoE
@@ -35,6 +38,7 @@ all-to-all is hidden (`results/overlap_gain.csv`).
 
 ```
 proposal/              project proposal (LaTeX)
+report/                final report: PDF, LaTeX source, bibliography
 simtools/              shared code
   config.py            every parameter and assumption, in one place
   workloads.py         AICB generation, workload fixes, compute filling, skew
