@@ -1,6 +1,5 @@
 """Make the report figures from results/ and data/."""
 
-import sys
 from pathlib import Path
 
 import matplotlib

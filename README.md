@@ -42,7 +42,7 @@ simtools/              shared code
   calibrate.py         single-point computation calibration against Fig. 10
   sim.py               run SimAI-Analytical and parse its summary
 experiments/           one script per study
-  fig10_bandwidth.py   Figure 10 + batch / compute / overlap sensitivity
+  fig10_bandwidth.py   calibration + Figure 10 + batch / compute / overlap sensitivity
   fig11b_tp_hostsize.py Figure 11(b) + bandwidth / compute / TP-efficiency sensitivity
   deepseek_moe.py      MoE: bandwidth x EP, host size x EP, TP control, skew, +-25% compute
   overlap_sensitivity.py MoE vs. GPT-3 bandwidth gain under DP / EP overlap
@@ -54,17 +54,40 @@ analysis/
   make_figures.py      all report figures
 data/                  digitized paper values (CSV)
 results/               tidy result tables (CSV) + calibration.json
-results/raw/           every SimAI-Analytical output CSV, one per run
+results/raw/           every SimAI-Analytical output CSV, one per run (690 runs)
 figures/               report figures (PDF)
+slides/                presentation (Beamer source, PDF, speaker script)
 demo/                  Docker-based quick demo (see demo/README.md)
 patches/               small AICB patch (DeepSeek workloads without a GPU)
 third_party/SimAI/     SimAI + AICB source (git submodule)
+requirements.txt       Python packages
+run_all.sh             rerun every experiment and redraw every figure
 ```
+
+## Where each result comes from
+
+Figures and tables are numbered as in the final report. Figures 1 and 2 (pipeline
+and network diagrams) and Tables 1, 2 and 5 are drawn in the report itself.
+
+| Report item | Script | Output |
+|---|---|---|
+| Fig. 3 left, Table 3 (Figure 10 replication) | `experiments/fig10_bandwidth.py` | `results/fig10_ours.csv`, `results/calibration.json`; paper values in `data/fig10_digitized.csv` |
+| Fig. 3 right, Table 7 (Figure 11(b)) | `experiments/fig11b_tp_hostsize.py` | `results/fig11b_ours.csv`, `results/fig11b_compare.csv`; paper values in `data/fig11b_digitized.csv` |
+| Fig. 4 (MoE bandwidth gain, breakdown) | `experiments/deepseek_moe.py` | `results/moe_bandwidth_ep.csv`; GPT-3 reference from `results/fig10_ours.csv` |
+| Fig. 5 (host size, MoE vs. GPT-3) | `analysis/hostsize_compare.py` | `results/hostsize_compare.csv`, built from `results/moe_hostsize_ep.csv`, `results/fig11b_ours.csv`, `results/fig11b_bw200_sensitivity.csv` |
+| Fig. 6 (expert-load skew) | `experiments/deepseek_moe.py` | `results/moe_bandwidth_ep.csv` (`skew` > 1) |
+| TP control (Section 5.4) | `experiments/deepseek_moe.py` | `results/moe_tp_control.csv` |
+| Fig. 7, Table 4 (overlap) | `experiments/overlap_sensitivity.py` | `results/overlap_gain.csv`, `results/overlap_sensitivity.csv` |
+| Table 6 (Figure 10 sensitivity) | `experiments/fig10_bandwidth.py` | `results/fig10_{batch,compute,overlap}_sensitivity.csv` |
+| Figure 11(b) sensitivity (bandwidth, compute, TP efficiency) | `experiments/fig11b_tp_hostsize.py` | `results/fig11b_{bw100,bw200,compute,tp_efficiency}_sensitivity.csv` |
+| Memory check (Section 4) | `analysis/memory_check.py` | `results/memory_check.csv` |
+
+All figure PDFs are drawn by `analysis/make_figures.py` from these tables.
 
 ## Rerun everything
 
-Requirements: Linux (or WSL2/Docker), `gcc`, `cmake`, Python 3 with `numpy`,
-`pandas`, `matplotlib`, `pillow`; `poppler-utils` only for re-digitizing.
+Requirements: Linux (or WSL2/Docker), `gcc`, `cmake`, Python 3 with the packages
+in `requirements.txt`; `poppler-utils` only for re-digitizing.
 No GPU and no PyTorch are needed.
 
 SimAI is pinned as a submodule at `third_party/SimAI` (commit `a57d765`, AICB
@@ -75,10 +98,12 @@ git clone --recurse-submodules https://github.com/Yiheng03/cs514-ai-cluster-netw
 cd cs514-ai-cluster-networking
 git -C third_party/SimAI/aicb apply ../../../patches/aicb_no_aiob.patch
 (cd third_party/SimAI && ./scripts/build.sh -c analytical)
+pip install -r requirements.txt
 sh run_all.sh                     # ~70 min; optional arg: paper PDF to re-digitize
 ```
 
-`SIMAI_ROOT` can point to a SimAI checkout elsewhere.
+`SIMAI_ROOT` can point to a SimAI checkout elsewhere. Run time per step: Figure 10
+about 5 min, Figure 11(b) about 20 min, MoE about 15 min, overlap about 25 min (laptop CPU).
 
 For a short check that everything builds and runs (about 5 minutes, Docker
 only), see [demo/README.md](demo/README.md).
@@ -92,6 +117,16 @@ only), see [demo/README.md](demo/README.md).
 * The distributed-optimizer parameter all-gather is placed in the DP group.
 * DeepSeek-V2-Lite with its published hidden size 2048 (AICB's preset uses 10944).
 * Computation = FLOPs / calibrated throughput (H100 164, H20 35 TFLOP/s).
+
+## Presentation
+
+`slides/slides.pdf` is the version presented on November 17, 2026, with the
+speaker script in `slides/`. Two things changed after the presentation:
+the host-size comparison on the takeaway slide compared MoE at 200 Gbit/s with
+GPT-3 at 400 Gbit/s; at the same bandwidth the benefit is about equal
+(`results/hostsize_compare.csv`), and `figures/moe_hostsize.pdf` was redrawn
+for that comparison. The overlap study (`experiments/overlap_sensitivity.py`)
+was added afterwards. Rebuilding `slides.tex` uses the current figures.
 
 ## References
 

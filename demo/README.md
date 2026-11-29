@@ -35,3 +35,8 @@ experiments themselves take about 30 seconds. Results are written to
 
 The numbers in `output/demo_fig10.csv` and `output/demo_moe.csv` match
 `results/fig10_ours.csv` and `results/moe_bandwidth_ep.csv`.
+
+`output/` was recorded on November 13, 2026, before `figures/moe_hostsize.pdf`
+was redrawn and `figures/overlap_gain.pdf` was added, so its figures are the
+earlier versions. A rerun of the demo steps on November 28 (Linux, without
+Docker) produced the same numbers and draws all current figures.
